@@ -88,65 +88,74 @@ REFLECTIONS = {
 
 
 def compare(rows, encoder):
-    """Rank pairs from the player's own value groups by contextual similarity."""
-    texts = [r.get("why",r["choice"]) for r in rows]
-    titles=list(REFLECTIONS)
-    probes=[f"{title}. {REFLECTIONS[title][0]}" for title in titles]
-    all_vectors=encoder.encode(texts+probes)
-    all_vectors-=all_vectors.mean(0)
-    all_vectors/=np.maximum(np.linalg.norm(all_vectors,axis=1,keepdims=True),1e-8)
-    vectors=all_vectors[:len(texts)]
-    similarities=vectors @ vectors.T
-    affinities=vectors @ all_vectors[len(texts):].T
+    """Retrieve evidence across chapters, including answers written by hand."""
+    from questions import SCENES
+
+    titles = list(REFLECTIONS)
+    codes = dict(zip("ABCDEFGHIJKLMN", titles))
+    labels, texts = [], []
+    for row, q in zip(rows, SCENES):
+        choice = row["choice"]
+        if q["branches"]:
+            pool = q["branches"]["reasons"]
+            options = {**pool["*"], **pool.get(choice, {})}
+            labels.append(next((codes[k] for k, text in options.items() if row["why"] == text), None))
+            texts.append(row["why"])
+        else:
+            options = dict(zip(q["choices"], q["keys"]))
+            labels.append(codes.get(options.get(choice)))
+            texts.append(choice)
+    probes = [f"{title}. {REFLECTIONS[title][0]}" for title in titles]
+    vectors = encoder.encode(texts + probes)
+    vectors -= vectors.mean(0)
+    vectors /= np.maximum(np.linalg.norm(vectors,axis=1,keepdims=True),1e-8)
+    emb = vectors[:len(rows)]
+    similarities = emb @ emb.T
+    affinities = emb @ vectors[len(rows):].T
+
     pairs = []
-    for i,r in enumerate(rows):
-        if "why" not in r:
-            continue
+    for i in range(len(rows)):
         for j in range(i+1,len(rows)):
-            s = rows[j]
-            if s["value"].casefold()!=r["value"].casefold() or texts[i]==texts[j]:
+            if i//5 == j//5 or texts[i]==texts[j]:
                 continue
-            similarity=float(similarities[i,j])
-            agreement=False
-            if r["value"] in titles:
-                pos=titles.index(r["value"])
-                # A repeated word alone is not enough to support a conclusion.
-                agreement=(all(pos in affinities[k].argsort()[-3:] for k in (i,j))
-                           and any(pos==affinities[k].argmax() for k in (i,j)))
-            weight=similarity+0.10*("why" not in s)+0.06*(r["without"]=="Сонголт өөрчлөгдөнө")
-            pairs.append((bool(agreement and similarity>0),weight,i,j))
-    parts=[]
-    seen=set()
-    reflect="Сонголтууд чинь өөр өөр ч цаана нь нэг хүсэл байгаа юм шиг санагдаж байна уу?"
-    for supported,score,i,j in sorted(pairs,reverse=True):
-        a,b=rows[i],rows[j]
-        title=a["value"]
-        if title in seen:
+            same = labels[i] and labels[i] == labels[j]
+            pos = titles.index(labels[i]) if same else int((affinities[i]+affinities[j]).argmax())
+            consistent = all(pos in affinities[k].argsort()[-3:] for k in (i,j))
+            similar = float(similarities[i,j])
+            score = similar + 0.18*bool(same) + 0.1*consistent
+            if not labels[j] or not labels[i]:
+                score += .08
+            pairs.append((score,i,j,pos, bool(same and consistent and similar>0)))
+    parts, used, seen = [],set(),set()
+    reflect = "Хариултуудынхаа аль нэгийг жилийн өмнө өөрөөр хэлэх байсан уу?"
+    for score,i,j,pos,matched in sorted(pairs,reverse=True):
+        if i in used or j in used or pos in seen:
             continue
-        seen.add(title)
-        lead,question=REFLECTIONS.get(title,("Энэ утгыг чи өөр өөр нөхцөлд онцолсон байна.",reflect))
-        if not supported:
-            lead="Энэ хоёр хариултыг чи нэг утгатай холбожээ. Хоёр өөр нөхцөлд яг юу нь чамд адилхан санагдсан бол?"
-        if not parts:
-            reflect=question
-        reason="Төсөөлөл болон өдөр тутмын сонголтын аль алинд энэ сэдэв гарчээ." if "why" not in b else "Хоёр өөр зүйлийг төсөөлөхдөө чи энэ шинжийг онцолжээ."
-        if a["without"]=="Сонголт өөрчлөгдөнө":
-            reason+=" Эхний жишээнд энэ шинж байгаагүй бол чи өөрөөр сонгох байжээ."
-        elif a["without"]=="Хэвээрээ":
-            reason+=" Харин эхний жишээнд энэ шинж үгүй байсан ч сонголт чинь хэвээр үлдэх байжээ."
-        if not supported:
-            reason=f'Эхний сонголтын тухайд «{a["feeling"]}» гэж бичсэн. Нөгөө тохиолдолд ч ийм мэдрэмж төрөх үү?'
-        elif a["feeling"]==b.get("feeling"):
-            reason+=f' Аль алинд нь «{a["feeling"]}» гэж хариулсан байна.'
-        parts.append(dict(title=title,text=f"{lead} {reason}",refs=[i+1,j+1]))
+        title = titles[pos]
+        lead, follow = REFLECTIONS[title]
+        first, second = SCENES[i]["topic"].lower(), SCENES[j]["topic"].lower()
+        if matched:
+            body = f"«{first.capitalize()}», «{second}» гэсэн хоёр өөр нөхцөлд нэг санаа давтагджээ. {lead}"
+            if len(parts)==0:
+                reflect=follow
+        else:
+            # Do not treat a semantic neighbour as proof of a psychological trait.
+            title = f"{first.capitalize()} ба {second}"
+            body = ("Энэ хоёр хариулт утгаараа ойролцоо байж мэднэ. " if score>.18
+                    else "Энэ хоёр сонголтыг зэрэгцүүлээд үзээрэй. ")
+            if not labels[i] or not labels[j]:
+                body += "Өөрийн үгээр бичсэн хэсгээ эргээд уншаарай. Энд нэг л хүсэл хоёр өөр байдлаар илэрсэн үү, эсвэл шалтгаан нь өөр байв уу?"
+            elif rows[i].get("reply") == "Өөрийг сонгоно":
+                body += "Эхний удаа тэр шинжгүй бол өөрийг сонгоно гэжээ. Дараагийн нөхцөлд ч тэр зүйл шийдвэрт чинь нөлөөлсөн үү?"
+            elif labels[i] and labels[j] and labels[i]!=labels[j]:
+                body += (f'Эхнийхэд «{labels[i].lower()}», нөгөөд нь «{labels[j].lower()}» гэсэн санаа ажиглагдаж байна. '
+                         'Эдгээрийг хоёуланг нь хадгалж чадсан нэг мөч санаанд чинь орж байна уу?')
+            else:
+                body += follow
+        parts.append(dict(title=title,text=body,refs=[i+1,j+1]))
+        seen.add(pos)
+        used.update((i,j))
         if len(parts)==3:
             break
-    if not parts:
-        scores=[(float(similarities[i,j]),i,j) for i in range(20) for j in range(20,len(rows))]
-        _,i,j=max(scores)
-        parts.append(dict(title="Хоёр сонголтоо харьцуулаарай",
-                          text="Давтагдсан утга хангалтгүй байлаа. Загвар энэ хоёр хариултыг хэллэгийн хувьд ойролцоо гэж үзсэн ч шалтгаан нь ижил эсэхийг чи өөрөө тунгаагаарай.",
-                          refs=[i+1,j+1]))
     return {"engine":"E5","parts":parts,"reflect":reflect}
-
 
